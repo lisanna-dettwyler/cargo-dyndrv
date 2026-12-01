@@ -495,7 +495,10 @@ async fn main() -> eyre::Result<()> {
 
             for feature in &unit.features {
                 let feature_name = feature.to_uppercase().replace("-", "_");
-                env.insert(format!("CARGO_FEATURE_{}", feature_name).into(), "".into());
+                // cargo sets CARGO_FEATURE_* to 1; cfg_aliases and other build-script helpers
+                // compare it against "1", so an empty value silently disables every
+                // `feature = ...` condition (wgpu-core's send_sync, cranelift, blst, ...)
+                env.insert(format!("CARGO_FEATURE_{}", feature_name).into(), "1".into());
             }
 
             env.insert("OPT_LEVEL".into(), unit.profile.opt_level.clone().into());
