@@ -55,6 +55,11 @@ struct ExternConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub path: Vec<String>,
+    // extra rustc flags for this crate's own units (e.g. `--cfg web_sys_unstable_apis`);
+    // some crates gate real API surface behind plain rustc cfgs that no manifest can set,
+    // which cargo users pass in global RUSTFLAGS but dyndrv has no other channel for
+    #[serde(default)]
+    pub rustflags: Vec<String>,
 }
 
 fn order_units(
@@ -356,6 +361,22 @@ async fn main() -> eyre::Result<()> {
             SingleDerivedPath::Opaque(src_path.clone()),
         ]);
 
+        // match on the exact package id first, then on the bare crate name
+        // (e.g. "openssl-sys") so one entry covers every version in a lock file;
+        // the "*" entry (if any) applies to every unit without a more specific one
+        let extern_name_key = unit
+            .pkg_id
+            .rsplit_once('#')
+            .map(|(_, nv)| nv.split('@').next().unwrap_or(nv).to_string());
+        let extern_config = all_extern_config
+            .get(&unit.pkg_id)
+            .or_else(|| {
+                extern_name_key
+                    .as_deref()
+                    .and_then(|k| all_extern_config.get(k))
+            })
+            .or_else(|| all_extern_config.get("*"));
+
         let (drv, meta) = if unit.mode == CompileMode::RunCustomBuild {
             // running build scripts always get HOST_CC/HOST_CXX, but if the target is local
             // (e.g. a build script for a dependency of a build script) its CC will be HOST_CC,
@@ -461,22 +482,7 @@ async fn main() -> eyre::Result<()> {
                 script.into_bytes()
             });
 
-            // match on the exact package id first, then on the bare crate name
-            // (e.g. "openssl-sys") so one entry covers every version in a lock file
-            let extern_name_key = unit
-                .pkg_id
-                .rsplit_once('#')
-                .map(|(_, nv)| nv.split('@').next().unwrap_or(nv).to_string());
-            // the "*" entry (if any) applies to every unit without a more specific one
-            if let Some(extern_config) = all_extern_config
-                .get(&unit.pkg_id)
-                .or_else(|| {
-                    extern_name_key
-                        .as_deref()
-                        .and_then(|k| all_extern_config.get(k))
-                })
-                .or_else(|| all_extern_config.get("*"))
-            {
+            if let Some(extern_config) = extern_config {
                 eprintln!("Handling external config for {}", unit.pkg_id);
                 for extra_input in &extern_config.inputs {
                     let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
@@ -643,6 +649,14 @@ async fn main() -> eyre::Result<()> {
 
             for feature in &unit.features {
                 add_feature(&mut args, feature);
+            }
+
+            // extra rustc flags from the extern entry (inputs/env/path above only concern
+            // build scripts; these go on the unit's own rustc command line)
+            if let Some(extern_config) = extern_config {
+                for flag in &extern_config.rustflags {
+                    args.push_back(flag.clone().into());
+                }
             }
 
             for transitive_dep in &transitive_deps[&unit_idx] {
