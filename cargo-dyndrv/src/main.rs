@@ -377,6 +377,17 @@ async fn main() -> eyre::Result<()> {
             })
             .or_else(|| all_extern_config.get("*"));
 
+        // extern inputs are mounted for every unit: a link-time library named by `#[link]`
+        // (libxdo, say) has no build script to hook, so the store path holding it must be in
+        // the sandbox of the unit that links it. env/path stay build-script-only.
+        if let Some(extern_config) = &extern_config {
+            for extra_input in &extern_config.inputs {
+                let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
+                    .wrap_err("Invalid store path in extra")?;
+                inputs.insert(SingleDerivedPath::Opaque(store_path));
+            }
+        }
+
         let (drv, meta) = if unit.mode == CompileMode::RunCustomBuild {
             // running build scripts always get HOST_CC/HOST_CXX, but if the target is local
             // (e.g. a build script for a dependency of a build script) its CC will be HOST_CC,
@@ -484,11 +495,6 @@ async fn main() -> eyre::Result<()> {
 
             if let Some(extern_config) = extern_config {
                 eprintln!("Handling external config for {}", unit.pkg_id);
-                for extra_input in &extern_config.inputs {
-                    let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
-                        .wrap_err("Invalid store path in extra")?;
-                    inputs.insert(SingleDerivedPath::Opaque(store_path));
-                }
 
                 for (var, value) in &extern_config.env {
                     env.insert(var.clone().into(), value.clone().into());
