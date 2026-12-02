@@ -222,10 +222,11 @@ fn link_outputs() -> eyre::Result<()> {
         .as_object()
         .ok_or_else(|| eyre::eyre!("no units in {}", attrs_path))?;
     for (name, path) in outputs {
-        let unit = units
-            .get(name)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| eyre::eyre!("no unit derivation for output {}", name))?;
+        let Some(unit) = units.get(name).and_then(|v| v.as_str()) else {
+            // the inert placeholder output of a crates derivation with no units: nix has
+            // already created the empty output directory, nothing to copy.
+            continue;
+        };
         let path = path
             .as_str()
             .ok_or_else(|| eyre::eyre!("output {} has no path", name))?;
