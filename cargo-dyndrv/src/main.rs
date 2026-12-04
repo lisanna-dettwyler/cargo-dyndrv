@@ -55,6 +55,11 @@ struct ExternConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub path: Vec<String>,
+    // extra rustc flags for this crate's own units (e.g. `--cfg web_sys_unstable_apis`);
+    // some crates gate real API surface behind plain rustc cfgs that no manifest can set,
+    // which cargo users pass in global RUSTFLAGS but dyndrv has no other channel for
+    #[serde(default)]
+    pub rustflags: Vec<String>,
 }
 
 fn order_units(
@@ -222,10 +227,11 @@ fn link_outputs() -> eyre::Result<()> {
         .as_object()
         .ok_or_else(|| eyre::eyre!("no units in {}", attrs_path))?;
     for (name, path) in outputs {
-        let unit = units
-            .get(name)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| eyre::eyre!("no unit derivation for output {}", name))?;
+        let Some(unit) = units.get(name).and_then(|v| v.as_str()) else {
+            // the inert placeholder output of a crates derivation with no units: nix has
+            // already created the empty output directory, nothing to copy.
+            continue;
+        };
         let path = path
             .as_str()
             .ok_or_else(|| eyre::eyre!("output {} has no path", name))?;
@@ -355,6 +361,33 @@ async fn main() -> eyre::Result<()> {
             SingleDerivedPath::Opaque(src_path.clone()),
         ]);
 
+        // match on the exact package id first, then on the bare crate name
+        // (e.g. "openssl-sys") so one entry covers every version in a lock file;
+        // the "*" entry (if any) applies to every unit without a more specific one
+        let extern_name_key = unit
+            .pkg_id
+            .rsplit_once('#')
+            .map(|(_, nv)| nv.split('@').next().unwrap_or(nv).to_string());
+        let extern_config = all_extern_config
+            .get(&unit.pkg_id)
+            .or_else(|| {
+                extern_name_key
+                    .as_deref()
+                    .and_then(|k| all_extern_config.get(k))
+            })
+            .or_else(|| all_extern_config.get("*"));
+
+        // extern inputs are mounted for every unit: a link-time library named by `#[link]`
+        // (libxdo, say) has no build script to hook, so the store path holding it must be in
+        // the sandbox of the unit that links it. env/path stay build-script-only.
+        if let Some(extern_config) = &extern_config {
+            for extra_input in &extern_config.inputs {
+                let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
+                    .wrap_err("Invalid store path in extra")?;
+                inputs.insert(SingleDerivedPath::Opaque(store_path));
+            }
+        }
+
         let (drv, meta) = if unit.mode == CompileMode::RunCustomBuild {
             // running build scripts always get HOST_CC/HOST_CXX, but if the target is local
             // (e.g. a build script for a dependency of a build script) its CC will be HOST_CC,
@@ -460,28 +493,8 @@ async fn main() -> eyre::Result<()> {
                 script.into_bytes()
             });
 
-            // match on the exact package id first, then on the bare crate name
-            // (e.g. "openssl-sys") so one entry covers every version in a lock file
-            let extern_name_key = unit
-                .pkg_id
-                .rsplit_once('#')
-                .map(|(_, nv)| nv.split('@').next().unwrap_or(nv).to_string());
-            // the "*" entry (if any) applies to every unit without a more specific one
-            if let Some(extern_config) = all_extern_config
-                .get(&unit.pkg_id)
-                .or_else(|| {
-                    extern_name_key
-                        .as_deref()
-                        .and_then(|k| all_extern_config.get(k))
-                })
-                .or_else(|| all_extern_config.get("*"))
-            {
+            if let Some(extern_config) = extern_config {
                 eprintln!("Handling external config for {}", unit.pkg_id);
-                for extra_input in &extern_config.inputs {
-                    let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
-                        .wrap_err("Invalid store path in extra")?;
-                    inputs.insert(SingleDerivedPath::Opaque(store_path));
-                }
 
                 for (var, value) in &extern_config.env {
                     env.insert(var.clone().into(), value.clone().into());
@@ -495,7 +508,10 @@ async fn main() -> eyre::Result<()> {
 
             for feature in &unit.features {
                 let feature_name = feature.to_uppercase().replace("-", "_");
-                env.insert(format!("CARGO_FEATURE_{}", feature_name).into(), "".into());
+                // cargo sets CARGO_FEATURE_* to 1; cfg_aliases and other build-script helpers
+                // compare it against "1", so an empty value silently disables every
+                // `feature = ...` condition (wgpu-core's send_sync, cranelift, blst, ...)
+                env.insert(format!("CARGO_FEATURE_{}", feature_name).into(), "1".into());
             }
 
             env.insert("OPT_LEVEL".into(), unit.profile.opt_level.clone().into());
@@ -639,6 +655,14 @@ async fn main() -> eyre::Result<()> {
 
             for feature in &unit.features {
                 add_feature(&mut args, feature);
+            }
+
+            // extra rustc flags from the extern entry (inputs/env/path above only concern
+            // build scripts; these go on the unit's own rustc command line)
+            if let Some(extern_config) = extern_config {
+                for flag in &extern_config.rustflags {
+                    args.push_back(flag.clone().into());
+                }
             }
 
             for transitive_dep in &transitive_deps[&unit_idx] {

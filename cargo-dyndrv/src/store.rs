@@ -192,6 +192,15 @@ pub async fn submit_crates<T: DaemonStore>(
     let mut outputs = BTreeMap::new();
     let mut inputs = BTreeSet::from([SingleDerivedPath::Opaque(me.store_path.clone())]);
     let mut units = serde_json::Map::new();
+    if crates.is_empty() {
+        // A lock file with no registry library units (every dependency is a bin-only or
+        // wasm-only crate) still has to produce the declared `crates.drv` output, and nix
+        // rejects a derivation without any outputs: give it one inert placeholder.
+        outputs.insert(
+            OUTPUT_OUT.clone(),
+            DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+        );
+    }
     for (name, drv_path) in crates {
         let output_name = format!("{}.drv", name);
         outputs.insert(
