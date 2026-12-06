@@ -60,6 +60,33 @@ struct ExternConfig {
     // which cargo users pass in global RUSTFLAGS but dyndrv has no other channel for
     #[serde(default)]
     pub rustflags: Vec<String>,
+    // native library search paths, propagated like `cargo:rustc-link-search` to every unit
+    // that depends on this crate (transitively): a -sys crate whose build script emits only
+    // `rustc-link-lib` (libxdo-sys) needs the unit that finally links to find the library,
+    // and the entry's `inputs` go along so the path exists in that sandbox
+    #[serde(default, rename = "linkSearch")]
+    pub link_search: Vec<String>,
+}
+
+/// The extern entry for a unit: the exact package id first, then the bare crate name
+/// (e.g. "openssl-sys") so one entry covers every version in a lock file; the "*" entry
+/// (if any) applies to every unit without a more specific one.
+fn extern_for<'a>(
+    all_extern_config: &'a BTreeMap<String, ExternConfig>,
+    unit: &Unit,
+) -> Option<&'a ExternConfig> {
+    let extern_name_key = unit
+        .pkg_id
+        .rsplit_once('#')
+        .map(|(_, nv)| nv.split('@').next().unwrap_or(nv).to_string());
+    all_extern_config
+        .get(&unit.pkg_id)
+        .or_else(|| {
+            extern_name_key
+                .as_deref()
+                .and_then(|k| all_extern_config.get(k))
+        })
+        .or_else(|| all_extern_config.get("*"))
 }
 
 fn order_units(
@@ -361,21 +388,7 @@ async fn main() -> eyre::Result<()> {
             SingleDerivedPath::Opaque(src_path.clone()),
         ]);
 
-        // match on the exact package id first, then on the bare crate name
-        // (e.g. "openssl-sys") so one entry covers every version in a lock file;
-        // the "*" entry (if any) applies to every unit without a more specific one
-        let extern_name_key = unit
-            .pkg_id
-            .rsplit_once('#')
-            .map(|(_, nv)| nv.split('@').next().unwrap_or(nv).to_string());
-        let extern_config = all_extern_config
-            .get(&unit.pkg_id)
-            .or_else(|| {
-                extern_name_key
-                    .as_deref()
-                    .and_then(|k| all_extern_config.get(k))
-            })
-            .or_else(|| all_extern_config.get("*"));
+        let extern_config = extern_for(&all_extern_config, unit);
 
         // extern inputs are mounted for every unit: a link-time library named by `#[link]`
         // (libxdo, say) has no build script to hook, so the store path holding it must be in
@@ -662,6 +675,32 @@ async fn main() -> eyre::Result<()> {
             if let Some(extern_config) = extern_config {
                 for flag in &extern_config.rustflags {
                     args.push_back(flag.clone().into());
+                }
+            }
+
+            // native library search paths (`linkSearch`) from this crate's extern entry and
+            // from every transitive dependency's: like cargo's `rustc-link-search`, the unit
+            // that finally links has to find a `-l` that a dependency's build script named.
+            // The entry's `inputs` come along so the path exists in this sandbox.
+            {
+                let mut link_search = BTreeSet::new();
+                let deps = transitive_deps[&unit_idx]
+                    .iter()
+                    .filter_map(|dep| extern_for(&all_extern_config, &unit_graph.units[*dep]));
+                for cfg in extern_config.into_iter().chain(deps) {
+                    if cfg.link_search.is_empty() {
+                        continue;
+                    }
+                    link_search.extend(cfg.link_search.iter().cloned());
+                    for extra_input in &cfg.inputs {
+                        let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
+                            .wrap_err("Invalid store path in extra")?;
+                        inputs.insert(SingleDerivedPath::Opaque(store_path));
+                    }
+                }
+                for dir in link_search {
+                    args.push_back("-L".into());
+                    args.push_back(format!("native={}", dir).into());
                 }
             }
 
