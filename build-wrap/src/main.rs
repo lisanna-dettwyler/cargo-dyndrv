@@ -11,8 +11,18 @@ fn push_arg(file: &mut File, flag: &str, value: &str) -> io::Result<()> {
     file.write_all(format!("{}\n{}\n", flag, value).as_bytes())
 }
 
+/// cargo's `envify`: the `links` name and the metadata key are uppercased and every `-`
+/// becomes `_`, so `links = "wasi-common-19"` emitting `cargo:wasi=...` reaches dependents
+/// as `DEP_WASI_COMMON_19_WASI`
+fn envify(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| c.to_uppercase())
+        .map(|c| if c == '-' { '_' } else { c })
+        .collect()
+}
+
 fn push_metadata(file: &mut File, links_key: &str, key: &str, value: &str) -> io::Result<()> {
-    file.write_all(format!("DEP_{}_{}={}\n", links_key, key.to_uppercase(), value).as_bytes())
+    file.write_all(format!("DEP_{}_{}={}\n", links_key, envify(key), value).as_bytes())
 }
 
 fn main() -> ExitCode {
@@ -21,7 +31,7 @@ fn main() -> ExitCode {
     // nix derivations can't set cwd, do it ourselves
     let cwd = args.next().expect("crate root argument");
 
-    let links_key = args.next().expect("links key argument").to_uppercase();
+    let links_key = envify(&args.next().expect("links key argument"));
     let flags_dir: PathBuf = args.next().expect("flags directory argument").into();
     let out_dir: PathBuf = args.next().expect("out directory argument").into();
     let executable: PathBuf = args.next().expect("executable argument").into();
